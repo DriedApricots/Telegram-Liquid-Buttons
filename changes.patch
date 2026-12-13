@@ -1,0 +1,1179 @@
+diff --git a/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
+index 5ebf3511..b5266c75 100644
+--- a/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
++++ b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
+@@ -1882,6 +1882,8 @@ public final class GlassContextExtractableContainer: UIView, ContextExtractableC
+     public var glassTintColor: GlassBackgroundView.TintColor? {
+         return self.normalParams?.tintColor
+     }
++    /// A context menu is about to extract the glass, or to give it back (`GlassMergeMember`).
++    var glassWillExtract: (() -> Void)?
+     /// Whether the glass view is lent out (`lendGlass`).
+     public private(set) var isGlassLent = false
+     private var glassFrameBeforeLending = CGRect()
+@@ -1970,6 +1972,7 @@ public final class GlassContextExtractableContainer: UIView, ContextExtractableC
+     }
+     
+     public func updateState(state: State, transition: Transition, completion: ((Bool) -> Void)?) {
++        self.glassWillExtract?()
+         // A context menu extracts the glass where this view has it.
+         self.reclaimGlass()
+         let previousState = self.state
+diff --git a/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassMerge.swift b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassMerge.swift
+new file mode 100644
+index 00000000..b63bd557
+--- /dev/null
++++ b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassMerge.swift
+@@ -0,0 +1,494 @@
++import Foundation
++import UIKit
++import ComponentFlow
++
++/// An interactive glass button that melts into its neighbours while a finger stretches it (`GlassMergeGroup`). `container`
++/// is the button's own glass container, placed where the glass was, or one it shares with buttons beside it. Its glass
++/// lies in a plain view there, which the group can move without the button's layout knowing. Glass whose owner must find it
++/// where it put it (the chat's input field, the navigation bar's capsules) stays there and leaves only while lent: such an
++/// owner calls `returnGlass` before it lays the glass out.
++public final class GlassMergeMember {
++    private final class HomeView: UIView {
++        var touched: (() -> Void)?
++        /// The glass this view stands in for while it is lent: takes the touch once it is back.
++        weak var standsInFor: UIView?
++        var leftWindow: (() -> Void)?
++
++        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
++            if let glass = self.standsInFor {
++                guard self.bounds.contains(point), self.isUserInteractionEnabled else {
++                    return nil
++                }
++                // In the window's coordinates: this view is gone once the glass is back.
++                let location = self.convert(point, to: nil)
++                self.touched?()
++                return glass.hitTest(glass.convert(location, from: nil), with: event)
++            }
++            if self.bounds.contains(point) {
++                self.touched?()
++            }
++            return super.hitTest(point, with: event)
++        }
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++            if self.window == nil {
++                self.leftWindow?()
++            }
++        }
++    }
++
++    private enum Storage {
++        /// The glass lies in `host`, in `home`.
++        case hosted
++        /// The glass is where its owner put it; `home` holds its place while it is lent.
++        case inPlace(glass: UIView)
++        /// As `inPlace`, for glass that can be lent by itself.
++        case capsule(GlassContextExtractableContainer)
++    }
++
++    public let container: GlassBackgroundContainerView
++    private let storage: Storage
++    private let home = HomeView()
++    private let host = UIView()
++    private weak var borrower: UIView?
++    private var placeBounds = CGRect()
++    private var placeCenter = CGPoint()
++    private var pressRecognizer: GlassPressRecognizer?
++    private var holdingWatcher: HomeView?
++    fileprivate weak var group: GlassMergeGroup?
++    /// A finger is on the button.
++    public private(set) var isPressed = false
++    private let ownsContainer: Bool
++    /// A view drawn over the glass from outside its container (a badge), taking no touches: it goes with the glass, above
++    /// the container that holds it.
++    private let overlay: UIView?
++    private weak var overlayHome: UIView?
++    private var overlayFrame = CGRect()
++
++    /// A button with a container of its own.
++    public convenience init(container: GlassBackgroundContainerView = GlassBackgroundContainerView(), glass: UIView, overlay: UIView? = nil) {
++        self.init(container: container, ownsContainer: true, home: container.contentView, glass: glass, overlay: overlay)
++    }
++
++    /// A button whose glass lies in `view`, somewhere inside a container it shares.
++    public convenience init(sharedContainer: GlassBackgroundContainerView, view: UIView, glass: UIView) {
++        self.init(container: sharedContainer, ownsContainer: false, home: view, glass: glass, overlay: nil)
++    }
++
++    private init(container: GlassBackgroundContainerView, ownsContainer: Bool, home: UIView, glass: UIView, overlay: UIView?) {
++        self.container = container
++        self.storage = .hosted
++        self.ownsContainer = ownsContainer
++        self.overlay = overlay
++        home.insertSubview(self.home, at: 0)
++        self.host.addSubview(glass)
++        self.home.addSubview(self.host)
++        self.home.touched = { [weak self] in
++            // A touch on a button whose glass is still with a neighbour that springs back: the glass comes home to take it.
++            guard let self, self.isLent, let group = self.group, !group.isPressed else {
++                return
++            }
++            group.end()
++        }
++        self.watchWindow()
++    }
++
++    /// Glass that stays where its owner lays it out, somewhere inside `container`. The presses on it are followed here.
++    public convenience init(container: GlassBackgroundContainerView, inPlace glass: UIView) {
++        self.init(container: container, storage: .inPlace(glass: glass), pressView: glass)
++        self.home.standsInFor = glass
++        self.home.touched = { [weak self] in
++            guard let self, let group = self.group, !group.isPressed else {
++                return
++            }
++            group.end()
++        }
++    }
++
++    /// As `init(container:inPlace:)`, for a capsule that can open a context menu (which ends the merge).
++    public convenience init(container: GlassBackgroundContainerView, capsule: GlassContextExtractableContainer) {
++        self.init(container: container, storage: .capsule(capsule), pressView: capsule.contentView)
++        self.home.isHidden = true
++        capsule.glassWillExtract = { [weak self] in
++            self?.endMerge()
++        }
++    }
++
++    private init(container: GlassBackgroundContainerView, storage: Storage, pressView: UIView) {
++        self.container = container
++        self.storage = storage
++        self.ownsContainer = false
++        self.overlay = nil
++        let pressRecognizer = GlassPressRecognizer(pressedChanged: { [weak self] isPressed in
++            self?.setPressed(isPressed)
++        })
++        self.pressRecognizer = pressRecognizer
++        pressView.addGestureRecognizer(pressRecognizer)
++        self.watchWindow()
++    }
++
++    deinit {
++        if let pressRecognizer = self.pressRecognizer {
++            pressRecognizer.view?.removeGestureRecognizer(pressRecognizer)
++        }
++    }
++
++    private func watchWindow() {
++        self.home.leftWindow = { [weak self] in
++            // On the next turn: this runs inside a change of the view hierarchy.
++            DispatchQueue.main.async {
++                guard let self, self.place.window == nil || (self.isLent && self.home.window == nil) else {
++                    return
++                }
++                self.group?.memberLeftWindow(self)
++            }
++        }
++    }
++
++    var isLent: Bool {
++        switch self.storage {
++        case .hosted:
++            return self.host.superview !== self.home
++        case .inPlace, .capsule:
++            return self.borrower != nil
++        }
++    }
++
++    /// The view that lies where the glass belongs, whether the glass is lent or not.
++    private var place: UIView {
++        switch self.storage {
++        case .hosted:
++            return self.home
++        case let .inPlace(glass):
++            return self.isLent ? self.home : glass
++        case let .capsule(capsule):
++            return capsule
++        }
++    }
++
++    /// The glass back in its own place if it is lent: its owner is about to lay it out.
++    public func returnGlass() {
++        if self.isLent {
++            self.group?.end()
++        }
++    }
++
++    /// Lays out the container (its frame is the owner's) and the glass's place in it. The glass's own frame is in
++    /// `size`'s coordinates, set by the owner.
++    public func update(size: CGSize, isDark: Bool, transition: ComponentTransition) {
++        guard case .hosted = self.storage else {
++            return
++        }
++        if self.ownsContainer {
++            self.container.update(size: size, isDark: isDark, transition: transition)
++        }
++        let bounds = CGRect(origin: CGPoint(), size: size)
++        transition.setFrame(view: self.home, frame: bounds)
++        if !self.isLent {
++            transition.setFrame(view: self.host, frame: bounds)
++        }
++    }
++
++    public func setPressed(_ isPressed: Bool) {
++        if self.isPressed != isPressed {
++            self.isPressed = isPressed
++            self.group?.pressedChanged(self, isPressed: isPressed)
++        }
++    }
++
++    /// On screen at full strength: glass in a shared container ignores its own alpha, so one that fades stays home.
++    fileprivate var canBeLent: Bool {
++        guard self.place.window != nil, !self.isLent else {
++            return false
++        }
++        if case let .capsule(capsule) = self.storage, capsule.isGlassLent {
++            return false
++        }
++        var view: UIView? = self.place
++        while let current = view {
++            if current.isHidden || current.alpha < 1.0 || (current.layer.presentation()?.opacity ?? 1.0) < 0.99 {
++                return false
++            }
++            view = current.superview
++        }
++        return true
++    }
++
++    /// Whether this button's glass joins `other`'s container while `other` is stretched: near it, and not scaled (it is
++    /// appearing or leaving then, and would come in at its full size).
++    fileprivate func isNeighbour(of other: GlassMergeMember, reach: CGFloat) -> Bool {
++        guard self !== other, self.container !== other.container, self.canBeLent, self.place.window === other.place.window else {
++            return false
++        }
++        let place = self.place
++        let frame = place.convert(place.bounds, to: other.place)
++        guard !frame.isEmpty, abs(frame.width - place.bounds.width) < 1.0 else {
++            return false
++        }
++        return other.place.bounds.insetBy(dx: -reach, dy: -reach).intersects(frame)
++    }
++
++    fileprivate func lend(to other: GlassMergeMember) {
++        let target = other.container.contentView
++        let frame = self.place.convert(self.place.bounds, to: target)
++        switch self.storage {
++        case .hosted:
++            target.insertSubview(self.host, at: 0)
++            self.host.frame = frame
++        case let .inPlace(glass):
++            guard let superview = glass.superview else {
++                return
++            }
++            self.placeBounds = glass.bounds
++            self.placeCenter = glass.center
++            self.home.isUserInteractionEnabled = glass.isUserInteractionEnabled
++            self.home.frame = glass.frame
++            superview.insertSubview(self.home, aboveSubview: glass)
++            // Straight from one superview to the other: an input field in the glass stays first responder.
++            target.insertSubview(glass, at: 0)
++            glass.frame = frame
++            self.borrower = target
++        case let .capsule(capsule):
++            capsule.addSubview(self.home)
++            let glass = capsule.lendGlass()
++            target.insertSubview(glass, at: 0)
++            glass.frame = frame
++            self.borrower = target
++        }
++        if let overlay = self.overlay, let overlayHome = overlay.superview, let target = other.container.superview {
++            self.overlayHome = overlayHome
++            self.overlayFrame = overlay.frame
++            let frame = overlayHome.convert(overlay.frame, to: target)
++            target.insertSubview(overlay, aboveSubview: other.container)
++            overlay.frame = frame
++        }
++    }
++
++    fileprivate func takeBack() {
++        switch self.storage {
++        case .hosted:
++            self.home.addSubview(self.host)
++            self.host.frame = self.home.bounds
++        case let .inPlace(glass):
++            // Unless the owner has moved it since.
++            if let superview = self.home.superview, glass.superview === self.borrower {
++                superview.insertSubview(glass, aboveSubview: self.home)
++                glass.bounds = self.placeBounds
++                glass.center = self.placeCenter
++            }
++            self.borrower = nil
++            self.home.removeFromSuperview()
++        case let .capsule(capsule):
++            if capsule.isGlassLent, capsule.lendGlass().superview === self.borrower {
++                capsule.reclaimGlass()
++            }
++            self.borrower = nil
++            self.home.removeFromSuperview()
++        }
++        if let overlay = self.overlay, let overlayHome = self.overlayHome {
++            self.overlayHome = nil
++            overlayHome.addSubview(overlay)
++            overlay.frame = self.overlayFrame
++        }
++    }
++
++    /// Glass that stays in place tells when its screen goes away only while something watches the container for it.
++    fileprivate func beginHolding() {
++        if case .hosted = self.storage {
++            return
++        }
++        self.holdingWatcher = HomeView()
++        self.holdingWatcher?.isHidden = true
++        self.holdingWatcher?.leftWindow = self.home.leftWindow
++        if let holdingWatcher = self.holdingWatcher {
++            self.container.contentView.addSubview(holdingWatcher)
++        }
++    }
++
++    fileprivate func endHolding() {
++        self.holdingWatcher?.leftWindow = nil
++        self.holdingWatcher?.removeFromSuperview()
++        self.holdingWatcher = nil
++    }
++
++    /// The glasses back in their own places (`GlassMergeGroup.end`).
++    public func endMerge() {
++        self.group?.end()
++    }
++}
++
++/// A view with one glass to melt with its neighbours', for owners that know it only as a view.
++public protocol GlassMergeView: UIView {
++    var glassMember: GlassMergeMember { get }
++}
++
++/// Melts neighbouring glass buttons together while one is stretched. UIKit joins glass shapes smoothly only inside one
++/// `UIGlassContainerEffect`, but buttons that fade or scale one by one need containers of their own: glass in a shared
++/// container ignores its alpha. So the neighbours' glass moves into the pressed button's container at the touch, and back
++/// once the button has sprung home. The pressed glass itself never moves: its touch goes on. Buttons that always show
++/// together need none of this: put them in one `GlassBackgroundContainerView`.
++public final class GlassMergeGroup {
++    private struct WeakMember {
++        weak var value: GlassMergeMember?
++    }
++
++    private var members: [WeakMember] = []
++    private weak var current: GlassMergeMember?
++    private var lent: [GlassMergeMember] = []
++    private var returnTimer: Timer?
++
++    /// How far around a button its neighbours join: past the farthest the glass stretches.
++    private static let reach: CGFloat = 60.0
++    /// The interactive glass's spring back, after the lift.
++    private static let returnDelay: Double = 0.9
++
++    public init() {
++    }
++
++    deinit {
++        self.returnTimer?.invalidate()
++    }
++
++    /// Held weakly: a button that goes away leaves by itself.
++    public func add(_ member: GlassMergeMember) {
++        self.members.removeAll(where: { $0.value == nil || $0.value === member })
++        self.members.append(WeakMember(value: member))
++        member.group = self
++    }
++
++    /// Whether a button holds the finger.
++    public var isPressed: Bool {
++        return self.members.contains(where: { $0.value?.isPressed ?? false })
++    }
++
++    fileprivate func pressedChanged(_ member: GlassMergeMember, isPressed: Bool) {
++        if isPressed {
++            self.begin(member)
++        } else if self.current === member {
++            self.returnTimer?.invalidate()
++            let timer = Timer(timeInterval: GlassMergeGroup.returnDelay, repeats: false, block: { [weak self] _ in
++                self?.end()
++            })
++            self.returnTimer = timer
++            RunLoop.main.add(timer, forMode: .common)
++        }
++    }
++
++    fileprivate func memberLeftWindow(_ member: GlassMergeMember?) {
++        if let member, self.current === member || member.isLent {
++            self.end()
++        }
++    }
++
++    private func begin(_ member: GlassMergeMember) {
++        self.returnTimer?.invalidate()
++        self.returnTimer = nil
++        if self.current === member {
++            return
++        }
++        self.end()
++        guard GlassBackgroundContainerView.mergesShapes else {
++            return
++        }
++        let neighbours = self.members.compactMap { $0.value }.filter { $0.isNeighbour(of: member, reach: GlassMergeGroup.reach) }
++        self.current = member
++        guard !neighbours.isEmpty else {
++            return
++        }
++        self.lent = neighbours
++        self.withoutAnimation {
++            member.beginHolding()
++            for other in neighbours {
++                other.lend(to: member)
++            }
++        }
++    }
++
++    /// Every glass back in its own container at once: the button has settled, or the owner needs the buttons apart (a
++    /// scroll, a menu's morph, a button that appears or leaves).
++    public func end() {
++        self.returnTimer?.invalidate()
++        self.returnTimer = nil
++        let current = self.current
++        self.current = nil
++        guard !self.lent.isEmpty else {
++            return
++        }
++        let lent = self.lent
++        self.lent.removeAll()
++        self.withoutAnimation {
++            for member in lent {
++                member.takeBack()
++            }
++            current?.endHolding()
++        }
++    }
++
++    private func withoutAnimation(_ f: () -> Void) {
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        UIView.performWithoutAnimation(f)
++        CATransaction.commit()
++    }
++}
++
++/// Reports a finger on a view, from the touch to its end, without taking part in the other gestures.
++public final class GlassPressRecognizer: UIGestureRecognizer {
++    private let pressedChanged: (Bool) -> Void
++    /// The finger has moved enough to stretch the glass (once per touch).
++    public var dragBegan: (() -> Void)?
++    private var startLocation: CGPoint?
++    private var didDrag = false
++
++    public init(pressedChanged: @escaping (Bool) -> Void) {
++        self.pressedChanged = pressedChanged
++        super.init(target: nil, action: nil)
++
++        self.cancelsTouchesInView = false
++        self.delaysTouchesBegan = false
++        self.delaysTouchesEnded = false
++    }
++
++    override public func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
++        return false
++    }
++
++    override public func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
++        return false
++    }
++
++    override public func reset() {
++        super.reset()
++        self.startLocation = nil
++        self.didDrag = false
++        self.pressedChanged(false)
++    }
++
++    override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
++        if self.startLocation == nil {
++            self.startLocation = touches.first?.location(in: nil)
++        }
++        self.pressedChanged(true)
++    }
++
++    override public func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
++        guard !self.didDrag, let start = self.startLocation, let location = touches.first?.location(in: nil) else {
++            return
++        }
++        if hypot(location.x - start.x, location.y - start.y) > 4.0 {
++            self.didDrag = true
++            self.dragBegan?()
++        }
++    }
++
++    override public func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
++        self.pressedChanged(false)
++        self.state = .failed
++    }
++
++    override public func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
++        self.pressedChanged(false)
++        self.state = .failed
++    }
++}
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gestures.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gestures.swift
+index ce5731b4..7e2873c8 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gestures.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gestures.swift
+@@ -64,6 +64,7 @@ extension ProfilePageCore {
+ 
+     /// Today's: a page drag cancels the long presses under it (the tabs' previews too), and the pull begins.
+     func pageWillBeginDragging() {
++        self.glassMerge.end()
+         if self.pageMotion.isBaked {
+             // A finger owns the page from here: the header applies per drag frame.
+             self.pageMotion.endBake()
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gifts.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gifts.swift
+index 82ade79b..e3c3aea6 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gifts.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Gifts.swift
+@@ -36,8 +36,8 @@ final class ProfileGiftsGestureTarget: NSObject {
+ 
+ extension ProfilePageCore {
+     /// The gifts' gesture (slice 8a, F §4.2) on the host's view: a drop grabbed or the rings spun, after the edge's
+-    /// swipe-back and before the page's scroll; a horizontal drag on the music island seeks instead; the navigation's
+-    /// swipe-back keeps only its edge in the gifts' area. A move out of the profile's view (plan 1's final review, I-2).
++    /// swipe-back and before the page's scroll; a horizontal drag on the music island seeks instead, one on the balance
++    /// stretches its glass; the navigation's swipe-back keeps only its edge in the gifts' area. A move out of the profile's view (plan 1's final review, I-2).
+     func wireGifts(on view: UIView) {
+         let target = ProfileGiftsGestureTarget(core: self, view: view)
+         self.giftsGestureTarget = target
+@@ -56,6 +56,10 @@ extension ProfilePageCore {
+             if let island = self.musicIslandView, !island.isHidden, island.bounds.contains(view.convert(point, to: island)) {
+                 return false
+             }
++            // One on the balance beside it stretches its glass.
++            if let pill = self.balancePillView, !pill.isHidden, pill.bounds.contains(view.convert(point, to: pill)) {
++                return false
++            }
+             return orbits.isInSpinArea(view.convert(point, to: orbits.frontContainer))
+         }
+         view.addGestureRecognizer(giftsRecognizer)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Layout.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Layout.swift
+index 7c29a498..0c522c04 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Layout.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Layout.swift
+@@ -216,8 +216,11 @@ extension ProfilePageCore {
+         self.collapsedScroll = collapsedScroll
+         self.hiddenScroll = hiddenScroll
+ 
+-        self.updateMusicIsland(frame: layout.musicIslandFrame, content: musicContent, gradient: gradient, ink: ink, theme: theme, strings: strings, transition: transition)
+-        self.updateBalancePill(frame: layout.balancePillFrame, balance: balance, gradient: gradient, isDark: theme.overallDarkAppearance, transition: transition)
++        // The buttons' own tint, not the one at the capsules' height: glasses that melt together (`GlassMergeGroup`) need
++        // equal tints. UIKit draws both tints where two unequal ones overlap, a dark patch on the joint.
++        let glassTintY = layout.buttonFrames.first?.midY
++        self.updateMusicIsland(frame: layout.musicIslandFrame, content: musicContent, gradient: gradient, glassTintY: glassTintY, ink: ink, theme: theme, strings: strings, transition: transition)
++        self.updateBalancePill(frame: layout.balancePillFrame, balance: balance, gradient: gradient, glassTintY: glassTintY, isDark: theme.overallDarkAppearance, transition: transition)
+         return ProfilePageHeaderResult(layout: layout, colors: colors, ink: ink, restGeometry: restGeometry, collapsedScroll: collapsedScroll, hiddenScroll: hiddenScroll)
+     }
+ 
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Music.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Music.swift
+index 38aa60d9..d59cf91c 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Music.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Music.swift
+@@ -217,11 +217,12 @@ extension ProfilePageCore {
+     }
+ 
+     /// The balance pill (a wallet's): the page's, beside the music island in its row and on its glass, tinted by the header's colour
+-    /// at its height on a coloured profile. It rides the page as the island does, not the status (the user,
++    /// at `glassTintY` on a coloured profile. It rides the page as the island does, not the status (the user,
+     /// 2026-11-16: they are independent).
+-    func updateBalancePill(frame: CGRect?, balance: (content: ProfileHeaderPillView.Content, accessibilityLabel: String)?, gradient: ProfileGradient?, isDark: Bool, transition: ComponentTransition) {
++    func updateBalancePill(frame: CGRect?, balance: (content: ProfileHeaderPillView.Content, accessibilityLabel: String)?, gradient: ProfileGradient?, glassTintY: CGFloat?, isDark: Bool, transition: ComponentTransition) {
+         guard let frame, let balance else {
+             if let view = self.balancePillView {
++                self.glassMerge.end()
+                 self.balancePillView = nil
+                 view.removeFromSuperview()
+             }
+@@ -233,6 +234,9 @@ extension ProfilePageCore {
+             view = current
+         } else {
+             view = ProfileHeaderPillView(frame: frame)
++            // A drag stretches the pill: the navigation's swipe-back does not start there.
++            view.disablesInteractiveTransitionGestureRecognizer = true
++            view.glassMerge = self.glassMerge
+             view.action = { [weak self, weak view] in
+                 guard let self, let view else {
+                     return
+@@ -247,17 +251,18 @@ extension ProfilePageCore {
+             self.balancePillView = view
+             pillTransition = .immediate
+         }
+-        let tint = gradient.map { UIColor($0.color(atY: frame.midY)).withAlphaComponent(0.55) }
++        let tint = gradient.map { UIColor($0.color(atY: glassTintY ?? frame.midY), alpha: 0.55) }
+         view.update(content: balance.content, style: ProfileHeaderPillView.balanceStyle, background: .glass(tint: tint, isDark: isDark), accessibilityLabel: balance.accessibilityLabel, transition: pillTransition)
+         pillTransition.setFrame(view: view, frame: frame)
+     }
+ 
+-    /// The music island (slice 8b, F §2.7): its glass tinted by the header's colour at its height on a coloured
++    /// The music island (slice 8b, F §2.7): its glass tinted by the header's colour at `glassTintY` on a coloured
+     /// profile, the buttons' ink, the progress's light (`Music.swift:525-536`).
+-    func updateMusicIsland(frame: CGRect?, content: ProfileMusicIslandView.Content?, gradient: ProfileGradient?, ink: UIColor, theme: PresentationTheme, strings: PresentationStrings, transition: ComponentTransition) {
++    func updateMusicIsland(frame: CGRect?, content: ProfileMusicIslandView.Content?, gradient: ProfileGradient?, glassTintY: CGFloat?, ink: UIColor, theme: PresentationTheme, strings: PresentationStrings, transition: ComponentTransition) {
+         self.updateMusicPulse()
+         guard let frame, let content, let handler = self.controller?.musicHandler else {
+             if let island = self.musicIslandView {
++                self.glassMerge.end()
+                 self.musicIslandView = nil
+                 // Today's strip leaves with a 0.2 s fade (P §2.2).
+                 island.isUserInteractionEnabled = false
+@@ -298,6 +303,7 @@ extension ProfilePageCore {
+         } else {
+             island = ProfileMusicIslandView(frame: frame)
+             island.pagePanGestureRecognizer = self.pageScroller.panGestureRecognizer
++            self.glassMerge.add(island.glassMember)
+             island.onTap = { [weak handler] justScrubbed in
+                 handler?.tap(justScrubbed: justScrubbed)
+             }
+@@ -332,7 +338,7 @@ extension ProfilePageCore {
+         var tint: UIColor?
+         if let gradient {
+             let color = UIColor(gradient.color(atY: frame.midY))
+-            tint = color.withAlphaComponent(0.55)
++            tint = UIColor(gradient.color(atY: glassTintY ?? frame.midY), alpha: 0.55)
+             var hue: CGFloat = 0.0
+             var saturation: CGFloat = 0.0
+             var brightness: CGFloat = 0.0
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Pass.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Pass.swift
+index dc1114d2..3c2a60ce 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Pass.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore+Pass.swift
+@@ -110,10 +110,13 @@ extension ProfilePageCore {
+         CATransaction.commit()
+     }
+ 
+-    /// How much of a header-only profile's colours is left at `offset` (`profileHeaderColorPresence`): all of it in
+-    /// edit mode, where the header rests.
++    /// How much of a header-only profile's colours is left at `offset` (`profileHeaderColorPresence`): none in
++    /// edit mode, a standard page whole.
+     func headerColorPresence(offset: CGFloat) -> CGFloat {
+-        guard !self.isEditing, self.collapsedScroll > 1.0 else {
++        if self.isEditing {
++            return 0.0
++        }
++        guard self.collapsedScroll > 1.0 else {
+             return 1.0
+         }
+         return profileHeaderColorPresence(collapseProgress: offset / self.collapsedScroll)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore.swift
+index beaf876b..7684f296 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/PageCore/ProfilePageCore.swift
+@@ -1,5 +1,6 @@
+ import Foundation
+ import UIKit
++import GlassBackgroundComponent
+ import Display
+ import AsyncDisplayKit
+ import SwiftSignalKit
+@@ -178,6 +179,8 @@ final class ProfilePageCore {
+     var musicIslandView: ProfileMusicIslandView?
+     /// The wallet's balance in the music island's row, the page's (`updateBalancePill`).
+     var balancePillView: ProfileHeaderPillView?
++    /// The glass buttons melt into each other while one is stretched: the island, the balance and the host's own.
++    let glassMerge = GlassMergeGroup()
+     /// The island fading out after its music left (0.2 s), until it is removed or comes back.
+     var departingMusicIslandView: ProfileMusicIslandView?
+     var musicIslandFadeGeneration = 0
+@@ -316,6 +319,9 @@ final class ProfilePageCore {
+             }
+             return !self.beginsPhotoPan(pan)
+         }
++        self.pageScroller.isDragHeld = { [weak self] in
++            return self?.glassMerge.isPressed ?? false
++        }
+         let touchRecognizer = ProfilePageTouchRecognizer(target: nil, action: nil)
+         touchRecognizer.onTouchDown = { [weak self] in
+             self?.pageTouchDown()
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileActionButtonsView.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileActionButtonsView.swift
+index fc39c065..8c50f030 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileActionButtonsView.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileActionButtonsView.swift
+@@ -9,6 +9,38 @@ import LottieComponent
+ import ContextUI
+ import ProfileModel
+ 
++/// The control in a circle's glass, as the navigation bar's buttons (`NavigationButtonComponent.View`): it tracks the finger
++/// wherever it goes, while the interactive glass around it stretches after it.
++private final class ProfileActionButtonControl: HighlightTrackingButton {
++    /// Once a touch: the finger moved past a resting finger's tremor.
++    var dragBegan: (() -> Void)?
++    /// In the window: the button moves and stretches under the finger.
++    private var startLocation = CGPoint()
++    /// The farthest the finger went from where it landed.
++    private var dragDistance: CGFloat = 0.0
++
++    /// The touch only stretched the button: its lift performs nothing (a tap's allowance, as a tap recognizer's).
++    var wasDragged: Bool {
++        return self.dragDistance > 10.0
++    }
++
++    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
++        self.startLocation = touch.location(in: nil)
++        self.dragDistance = 0.0
++        return super.beginTracking(touch, with: event)
++    }
++
++    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
++        let location = touch.location(in: nil)
++        let previousDistance = self.dragDistance
++        self.dragDistance = max(previousDistance, hypot(location.x - self.startLocation.x, location.y - self.startLocation.y))
++        if previousDistance <= 4.0 && self.dragDistance > 4.0 {
++            self.dragBegan?()
++        }
++        return super.continueTracking(touch, with: event)
++    }
++}
++
+ /// The header's row of glass circles (F §2.6): 54 pt circles, today's icon for each key, its label in lowercase 6 pt
+ /// under the circle. Each circle has a glass container of its own: the chat's expansion fades and scales each button
+ /// on its own, and a glass shape inside a shared container ignores its own alpha. A button's column (its circle and
+@@ -18,6 +50,9 @@ final class ProfileActionButtonsView: UIView {
+         let source: ContextControllerSourceView
+         let container: GlassBackgroundContainerView
+         let glass: GlassBackgroundView
++        let member: GlassMergeMember
++        /// Holds the icon; a touch on the circle is its.
++        let control: ProfileActionButtonControl
+         /// The static icons, drawn white and tinted, so a colour change animates (`ProfileTintImageView`).
+         let iconView: ProfileTintImageView
+         var iconImageName: String?
+@@ -34,13 +69,18 @@ final class ProfileActionButtonsView: UIView {
+             self.source = ContextControllerSourceView()
+             self.container = GlassBackgroundContainerView()
+             self.glass = GlassBackgroundView()
++            self.control = ProfileActionButtonControl()
++            self.control.isExclusiveTouch = true
+             self.iconView = ProfileTintImageView()
++            self.iconView.isUserInteractionEnabled = false
+             self.iconView.centersImage = true
+             self.label = ProfileTintText()
+-            self.container.contentView.addSubview(self.glass)
+-            self.glass.contentView.addSubview(self.iconView)
+-            self.source.addSubview(self.container)
++            self.member = GlassMergeMember(container: self.container, glass: self.glass)
++            self.glass.contentView.addSubview(self.control)
++            self.control.addSubview(self.iconView)
++            // Under the glass: a button dragged down over its label refracts it.
+             self.source.addSubview(self.label)
++            self.source.addSubview(self.container)
+             // The button's menus (More, Mute, Voice Chat, Live Stream) morph out of its glass, which holds the icon
+             // (`docs/context-menu-liquid-morph.md`): the glass is the menus' reference view, never its wrapper, which
+             // would leave the glass behind. The column's press scale stays off, as the legacy action row's and the bar
+@@ -50,9 +90,34 @@ final class ProfileActionButtonsView: UIView {
+             // The label takes no touches, so a tap on it lands on the column, whose layer renders nothing: such a view
+             // gets no real touches on iOS 26/27 (root CLAUDE.md, "iOS 26/27 windows and touch delivery").
+             self.source.layer.contents = ProfileActionButtonsView.transparentContents
++            // A drag on a button stretches its glass: the navigation's swipe-back does not start there (nor does the
++            // page's scroll, `GlassMergeMember.isPressed`).
++            self.source.disablesInteractiveTransitionGestureRecognizer = true
++            self.control.highligthedChanged = { [weak self] highlighted in
++                self?.setPressed(highlighted)
++            }
++            // A drag stretches the button and opens no menu; a finger that holds still opens it at the system's long
++            // press time (the delay and the gesture's own 0.2 s), which leaves time to start a drag.
++            self.source.beginDelay = 0.3
++            self.control.dragBegan = { [weak self] in
++                self?.source.contextGesture?.cancel()
++            }
+             self.source.isAccessibilityElement = true
+             self.source.accessibilityTraits = .button
+         }
++
++        /// The interactive glass grows by an amount UIKit does not let one set, so the pressed button is drawn smaller
++        /// by `pressedScale`, which leaves a softer growth. On the glass's sublayers: the container's own transform and
++        /// alpha are the chat's expansion's, and it holds the neighbours' glass meanwhile (`GlassMergeGroup`).
++        private func setPressed(_ isPressed: Bool) {
++            let scale = isPressed ? ProfileActionButtonsView.pressedScale : 1.0
++            let transition: ComponentTransition = .spring(duration: isPressed ? 0.25 : 0.4)
++            transition.setSublayerTransform(view: self.glass, transform: CATransform3DMakeScale(scale, scale, 1.0))
++            // The content dims, as a bar button's.
++            let alphaTransition: ComponentTransition = isPressed ? .immediate : .easeInOut(duration: 0.2)
++            alphaTransition.setAlpha(view: self.control, alpha: isPressed ? 0.6 : 1.0)
++            self.member.setPressed(isPressed)
++        }
+     }
+ 
+     var onTap: ((ProfileButtonKind, UIView) -> Void)?
+@@ -65,6 +130,8 @@ final class ProfileActionButtonsView: UIView {
+     /// The label's width: the prototype's per-item column (Actions.swift:5-7).
+     /// The label's line height (Actions.swift:31).
+     static let labelHeight: CGFloat = 13.0
++    /// What a pressed button's growth is multiplied by (`ButtonView.setPressed`).
++    private static let pressedScale: CGFloat = 0.92
+     private static let transparentContents: CGImage? = generateImage(CGSize(width: 1.0, height: 1.0), opaque: false, rotatedContext: { size, context in
+         context.clear(CGRect(origin: CGPoint(), size: size))
+     })?.cgImage
+@@ -89,6 +156,9 @@ final class ProfileActionButtonsView: UIView {
+         fatalError("init(coder:) has not been implemented")
+     }
+ 
++    /// The page's glass buttons, which the circles melt into; set before the first update.
++    weak var glassMerge: GlassMergeGroup?
++
+     /// `frames` are the circles in this view's coordinates; `tint(frame)` the glass tint for one, nil for untinted.
+     func update(kinds: [ProfileButtonKind], frames: [CGRect], columnWidth: CGFloat, labelCenterY: CGFloat, ink: UIColor, tint: (CGRect) -> UIColor?, isDark: Bool, strings: PresentationStrings, size: CGSize, transition: ComponentTransition) {
+         while self.buttons.count > kinds.count {
+@@ -97,13 +167,21 @@ final class ProfileActionButtonsView: UIView {
+         }
+         while self.buttons.count < kinds.count {
+             let button = ButtonView()
++            self.glassMerge?.add(button.member)
+             self.addSubview(button.source)
+-            button.source.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:))))
++            button.control.addTarget(self, action: #selector(self.controlTouchedDown(_:)), for: .touchDown)
++            button.control.addTarget(self, action: #selector(self.controlPressed(_:)), for: .touchUpInside)
++            // The label's taps: the circle's are its control's.
++            let labelTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.labelTapGesture(_:)))
++            labelTapRecognizer.cancelsTouchesInView = false
++            button.source.addGestureRecognizer(labelTapRecognizer)
+             button.source.activated = { [weak self, weak button] gesture, _ in
+                 guard let self, let button, let kind = button.kind else {
+                     gesture.cancel()
+                     return
+                 }
++                // The menu morphs out of the glass at its own size.
++                button.control.cancelTracking(with: nil)
+                 self.onLongPress?(kind, button.glass, gesture)
+             }
+             self.buttons.append(button)
+@@ -129,8 +207,9 @@ final class ProfileActionButtonsView: UIView {
+             transition.setFrame(view: button.source, frame: columnFrame)
+             let circleFrame = frame.offsetBy(dx: -columnFrame.minX, dy: -columnFrame.minY)
+             transition.setFrame(view: button.container, frame: circleFrame)
+-            button.container.update(size: frame.size, isDark: isDark, transition: transition)
++            button.member.update(size: frame.size, isDark: isDark, transition: transition)
+             transition.setFrame(view: button.glass, frame: CGRect(origin: CGPoint(), size: frame.size))
++            transition.setFrame(view: button.control, frame: CGRect(origin: CGPoint(), size: frame.size))
+             self.updateGlass(button: button, size: frame.size, tint: tintColor, isDark: isDark, transition: transition)
+ 
+             if button.kind != kind || button.iconColor != ink {
+@@ -177,10 +256,28 @@ final class ProfileActionButtonsView: UIView {
+         }
+     }
+ 
+-    @objc private func tapGesture(_ recognizer: UITapGestureRecognizer) {
++    /// The touched button goes above the others, so that its glass refracts their labels too; it stays there after the
++    /// lift, while it springs back, until another is touched.
++    @objc private func controlTouchedDown(_ control: UIControl) {
++        for button in self.buttons {
++            button.source.layer.zPosition = button.control === control ? 1.0 : 0.0
++        }
++    }
++
++    @objc private func controlPressed(_ control: UIControl) {
++        guard let button = self.buttons.first(where: { $0.control === control }), let kind = button.kind, !button.control.wasDragged else {
++            return
++        }
++        self.onTap?(kind, button.glass)
++    }
++
++    @objc private func labelTapGesture(_ recognizer: UITapGestureRecognizer) {
+         guard recognizer.state == .ended, let button = self.buttons.first(where: { $0.source === recognizer.view }), let kind = button.kind else {
+             return
+         }
++        if button.container.frame.contains(recognizer.location(in: button.source)) {
++            return
++        }
+         self.onTap?(kind, button.glass)
+     }
+ 
+@@ -220,7 +317,7 @@ final class ProfileActionButtonsView: UIView {
+                     }
+                     let shown = GlassBackgroundView.TintColor.blended(from: from, to: tint, fraction: fraction, isDark: isDark)
+                     button.shownGlassTint = shown
+-                    button.glass.update(size: button.glass.bounds.size, cornerRadius: button.glass.bounds.height / 2.0, isDark: isDark, tintColor: shown, transition: .immediate)
++                    button.glass.update(size: button.glass.bounds.size, cornerRadius: button.glass.bounds.height / 2.0, isDark: isDark, tintColor: shown, isInteractive: true, transition: .immediate)
+                 }, completion: { [weak button] in
+                     button?.glassFade = nil
+                 })
+@@ -229,7 +326,7 @@ final class ProfileActionButtonsView: UIView {
+             }
+         }
+         // While a fade runs, the tint it shows: the layout's transition moves only the size.
+-        button.glass.update(size: size, cornerRadius: cornerRadius, isDark: isDark, tintColor: button.shownGlassTint ?? tint, transition: transition)
++        button.glass.update(size: size, cornerRadius: cornerRadius, isDark: isDark, tintColor: button.shownGlassTint ?? tint, isInteractive: true, transition: transition)
+     }
+ 
+     /// `plays`: the animated icon plays once from its start (`profileButtonIconPlays`); otherwise it shows its last frame.
+@@ -309,7 +406,8 @@ final class ProfileActionButtonsView: UIView {
+                 containerSize: ProfileActionButtonsView.iconBoxSize
+             )
+             if let view = animatedIcon.view, view.superview == nil {
+-                button.glass.contentView.addSubview(view)
++                view.isUserInteractionEnabled = false
++                button.control.addSubview(view)
+             }
+             // The new state's animation is loaded by now (an app bundle animation loads at once on the main queue), so
+             // it plays from its start, as today's.
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileHeaderPillView.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileHeaderPillView.swift
+index 995971ad..f7ba95af 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileHeaderPillView.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileHeaderPillView.swift
+@@ -61,6 +61,10 @@ final class ProfileHeaderPillView: UIView {
+     private let backgroundLayer = SimpleLayer()
+     private var glassContainer: GlassBackgroundContainerView?
+     private var glass: GlassBackgroundView?
++    /// The glass pill's; nil on a fill.
++    private var glassMember: GlassMergeMember?
++    /// The buttons the glass pill melts into; set before the first update.
++    weak var glassMerge: GlassMergeGroup?
+     private var glassStyle: (tint: UIColor?, isDark: Bool)?
+     private let contentView = UIView()
+     private var itemViews: [UIView] = []
+@@ -77,6 +81,9 @@ final class ProfileHeaderPillView: UIView {
+         self.isAccessibilityElement = true
+         self.accessibilityTraits = .button
+         self.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.tapped)))
++        self.addGestureRecognizer(GlassPressRecognizer(pressedChanged: { [weak self] isPressed in
++            self?.glassMember?.setPressed(isPressed)
++        }))
+     }
+ 
+     required init?(coder: NSCoder) {
+@@ -151,6 +158,7 @@ final class ProfileHeaderPillView: UIView {
+                 glassContainer.removeFromSuperview()
+                 self.glassContainer = nil
+                 self.glass = nil
++                self.glassMember = nil
+                 self.glassStyle = nil
+             }
+             transition.setBackgroundColor(layer: self.backgroundLayer, color: fill)
+@@ -159,7 +167,9 @@ final class ProfileHeaderPillView: UIView {
+             if self.glassContainer == nil {
+                 let glassContainer = GlassBackgroundContainerView()
+                 let glass = GlassBackgroundView()
+-                glassContainer.contentView.addSubview(glass)
++                let glassMember = GlassMergeMember(container: glassContainer, glass: glass)
++                self.glassMerge?.add(glassMember)
++                self.glassMember = glassMember
+                 glass.contentView.addSubview(self.contentView)
+                 self.insertSubview(glassContainer, at: 0)
+                 self.glassContainer = glassContainer
+@@ -181,7 +191,7 @@ final class ProfileHeaderPillView: UIView {
+         }
+         let bounds = CGRect(origin: CGPoint(), size: size)
+         transition.setFrame(view: glassContainer, frame: bounds)
+-        glassContainer.update(size: size, isDark: glassStyle.isDark, transition: transition)
++        self.glassMember?.update(size: size, isDark: glassStyle.isDark, transition: transition)
+         transition.setFrame(view: glass, frame: bounds)
+         let tintColor: GlassBackgroundView.TintColor
+         if let tint = glassStyle.tint {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileMusicIslandView.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileMusicIslandView.swift
+index d565ef38..86d337af 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileMusicIslandView.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileMusicIslandView.swift
+@@ -27,6 +27,7 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
+ 
+     private let container = GlassBackgroundContainerView()
+     private let glass = GlassBackgroundView()
++    let glassMember: GlassMergeMember
+     private let fillLayer = SimpleLayer()
+     /// The fill's clip: the capsule itself, so the light never shows square corners past the island's rounded ends.
+     private let fillClipLayer = SimpleLayer()
+@@ -64,9 +65,12 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
+     private var barsTime: Double = 0.0
+ 
+     override init(frame: CGRect) {
++        self.glassMember = GlassMergeMember(container: self.container, glass: self.glass)
+         super.init(frame: frame)
+         self.addSubview(self.container)
+-        self.container.contentView.addSubview(self.glass)
++        self.addGestureRecognizer(GlassPressRecognizer(pressedChanged: { [weak self] isPressed in
++            self?.glassMember.setPressed(isPressed)
++        }))
+         self.fillLayer.anchorPoint = CGPoint()
+         self.fillClipLayer.masksToBounds = true
+         self.fillClipLayer.addSublayer(self.fillLayer)
+@@ -121,7 +125,7 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
+ 
+         let bounds = CGRect(origin: CGPoint(), size: size)
+         transition.setFrame(view: self.container, frame: bounds)
+-        self.container.update(size: size, isDark: style.isDark, transition: transition)
++        self.glassMember.update(size: size, isDark: style.isDark, transition: transition)
+         transition.setFrame(view: self.glass, frame: bounds)
+         let tintColor: GlassBackgroundView.TintColor
+         if let tint = style.tint {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfilePageScroller.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfilePageScroller.swift
+index 0f7c7a05..5edca334 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfilePageScroller.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfilePageScroller.swift
+@@ -144,6 +144,9 @@ final class ProfilePageScroller: UIView {
+ 
+     /// The host's say on whether the page's pan begins (after the switch/slider rule).
+     var panShouldBegin: ((UIPanGestureRecognizer) -> Bool)?
++    /// Whether a view of the page holds the finger for itself (a pressed action button): the page does not scroll by its
++    /// drag. Asked of the view, as the touch's start point worked out from the pan is not exact enough at its edge.
++    var isDragHeld: (() -> Bool)?
+ 
+     /// While the content moves (and no drag holds it), the view a touch at `point` (in this view's space) lands on
+     /// instead of the content itself: the tabs' container, whose sideways pan then stays in the touch's chain.
+@@ -302,6 +305,9 @@ final class ProfilePageScroller: UIView {
+     }
+ 
+     private func shouldBeginPan(_ pan: UIPanGestureRecognizer) -> Bool {
++        if self.isDragHeld?() == true {
++            return false
++        }
+         // Where the touch began: the pan begins after its hysteresis, by which time the finger may have left a switch.
+         let host = self.engine.contentHost
+         let location = pan.location(in: host)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+index 2ed1688f..4cc5d58c 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+@@ -716,6 +716,8 @@ final class ProfileScreenComponent: Component {
+         private var areTabsPinned = false
+         /// The layout that applies the switch animates the bar's glass.
+         private var isSwitchingLook = false
++        /// The layout that enters or leaves edit mode, which shows the standard look: the bar's glass fades with it.
++        private var isSwitchingEdit = false
+         /// Set around the pin to an initial pane: a switch it causes applies at once (nothing fades on opening).
+         private var switchesLookAtOnce = false
+         /// The strip's glass tint stepping to the switch's (`ProfileGlassFade`).
+@@ -1041,10 +1043,13 @@ final class ProfileScreenComponent: Component {
+             self.pageContentView.insertSubview(self.infoCardView, belowSubview: self.pocketView)
+             self.pageContentView.insertSubview(self.sectionStackView, belowSubview: self.pocketView)
+ 
++            self.buttonsView.glassMerge = self.core.glassMerge
+             self.buttonsView.onTap = { [weak self] kind, view in
++                self?.core.glassMerge.end()
+                 self?.buttonPressed(kind, view: view, gesture: nil)
+             }
+             self.buttonsView.onLongPress = { [weak self] kind, view, gesture in
++                self?.core.glassMerge.end()
+                 self?.buttonPressed(kind, view: view, gesture: gesture)
+             }
+ 
+@@ -1202,7 +1207,10 @@ final class ProfileScreenComponent: Component {
+             // scrolled (`updateHeaderColorLook`): the bar, the title, the status bar and what is left of the colours.
+             // So does it with the photo open: the photo fades into the standard page, as a standard profile's; the switch
+             // runs as the photo starts to open or close (`pageCorePhotoNeedsUpdate`).
+-            if View.colorExtent == .header && (self.shownHeaderColorHasLeft || self.isPhotoExpanded || profilePhotoIsOver(expand: self.motion.value(.expand))) {
++            // Edit mode is a standard page whole: its fields do not stand on the profile's colour.
++            if self.isEditing {
++                look = .standard
++            } else if View.colorExtent == .header && (self.shownHeaderColorHasLeft || self.isPhotoExpanded || profilePhotoIsOver(expand: self.motion.value(.expand))) {
+                 look = .standard
+             }
+             // The page under the header (its backdrop, the cards, the tabs): the standard look when only the header is
+@@ -1579,7 +1587,8 @@ final class ProfileScreenComponent: Component {
+                     guard let gradient else {
+                         return nil
+                     }
+-                    return UIColor(gradient.color(atY: bandMinY + frame.midY), alpha: 0.55)
++                    // Exactly the music's and the balance's height (`glassTintY`): equal tints melt without a dark joint.
++                    return UIColor(gradient.color(atY: layout.buttonFrames.first?.midY ?? bandMinY + frame.midY), alpha: 0.55)
+                 }, isDark: theme.overallDarkAppearance, strings: environment.strings, size: buttonsBand.size, transition: transition)
+                 // The header's colours over a standard page: down to a blurred edge behind the first card (the leading
+                 // cards come first, then the info card; without either, where the section stack's first card goes).
+@@ -1779,7 +1788,7 @@ final class ProfileScreenComponent: Component {
+             self.core.applyLookGlass(gradient: gradient)
+             self.shownGradient = pageGradient
+             if let controller = environment.controller() as? ProfileScreen {
+-                if self.isSwitchingLook && !transition.animation.isImmediate {
++                if self.isSwitchingEdit || (self.isSwitchingLook && !transition.animation.isImmediate) {
+                     controller.fadeAppearance(to: self.barGlass, duration: ProfileScreenComponent.lookSwitchDuration, readaptsGlass: profileLookSwitchReadaptsGlass(pageIsPlain: pageIsPlain, revealFrom: revealFrom, revealTo: reveal))
+                 } else {
+                     controller.updateAppearance(glass: self.barGlass, animated: false)
+@@ -2351,6 +2360,7 @@ final class ProfileScreenComponent: Component {
+             self.pageScroller.haltMotion()
+             let previousOffset = self.pageScroller.offset
+             let previousPocketAlpha = self.pocketView.alpha
++            self.core.glassMerge.end()
+             let before = self.editSwitchState()
+             self.pageScroller.setOffset(0.0)
+             // The note as its field shows it (today's `chatInputStateStringWithAppliedEntities`, as the note's row).
+@@ -2372,7 +2382,9 @@ final class ProfileScreenComponent: Component {
+                 self.editSession = ProfileEditSession(firstName: snapshot.firstName, lastName: snapshot.lastName, note: chatInputStateStringWithAppliedEntities(note?.text ?? "", entities: note?.entities ?? []))
+             }
+             self.isEditing = true
++            self.isSwitchingEdit = true
+             self.state?.updated(transition: .immediate)
++            self.isSwitchingEdit = false
+             self.crossDissolveContent(before: before)
+             self.core.animateEditSwitchScroll(from: previousOffset, pocketAlpha: previousPocketAlpha)
+             if focusNote {
+@@ -2399,7 +2411,9 @@ final class ProfileScreenComponent: Component {
+             let previousOffset = self.pageScroller.offset
+             let previousPocketAlpha = self.pocketView.alpha
+             self.pageScroller.setOffset(0.0)
++            self.isSwitchingEdit = true
+             self.state?.updated(transition: .immediate)
++            self.isSwitchingEdit = false
+             self.crossDissolveContent(before: before)
+             self.core.animateEditSwitchScroll(from: previousOffset, pocketAlpha: previousPocketAlpha)
+             (self.controller?.parent as? TabBarController)?.updateIsTabBarHidden(false, transition: .animated(duration: 0.3, curve: .linear))
+@@ -4829,6 +4843,7 @@ final class ProfileScreenComponent: Component {
+             self.controller?.startOrbitIntro(open: .expansion(dampingRatio: openSpring.dampingRatio, response: openSpring.response, height: screenView.bounds.height))
+             // A release's motion still holding the page stops where it is, so the page does not move under the loan; it goes
+             // on if the loan comes back with the page still the profile's (`resumeMotionAfterLoan`).
++            self.core.glassMerge.end()
+             self.loanStoppedHeldMotion = self.pull == nil && self.pageScroller.isMoving
+             self.pageScroller.haltMotion()
+             // A bake (the photo's spring goes on through a halt) parks the header's models at its destination: the loan
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsEditPage.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsEditPage.swift
+index 05c7f866..7d44406b 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsEditPage.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsEditPage.swift
+@@ -438,7 +438,9 @@ extension SettingsScreenComponent.View {
+         }
+         self.editSession = session
+         self.isEditing = true
++        self.isSwitchingEdit = true
+         self.state?.updated(transition: .immediate)
++        self.isSwitchingEdit = false
+         self.crossDissolve(before: before)
+         self.core.animateEditSwitchScroll(from: previousOffset, pocketAlpha: previousPocketAlpha)
+     }
+@@ -457,7 +459,9 @@ extension SettingsScreenComponent.View {
+         let previousOffset = self.core.pageScroller.offset
+         let previousPocketAlpha = self.core.pocketView.alpha
+         self.core.pageScroller.setOffset(0.0)
++        self.isSwitchingEdit = true
+         self.state?.updated(transition: .immediate)
++        self.isSwitchingEdit = false
+         self.crossDissolve(before: before)
+         self.core.animateEditSwitchScroll(from: previousOffset, pocketAlpha: previousPocketAlpha)
+         (self.controller?.parent as? TabBarController)?.updateIsTabBarHidden(false, transition: .animated(duration: 0.3, curve: .linear))
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
+index 7fc6ee30..429639d6 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
+@@ -83,6 +83,8 @@ final class SettingsScreenComponent: Component {
+         private var shownHeaderColorHasLeft = false
+         /// Inside the look switch's layout (`runLookSwitch`): the bar's glass and the colours fade with it.
+         private var isSwitchingLook = false
++        /// The layout that enters or leaves edit mode, which shows the standard look: the bar's glass fades with it.
++        var isSwitchingEdit = false
+ 
+         override init(frame: CGRect) {
+             super.init(frame: frame)
+@@ -227,7 +229,8 @@ final class SettingsScreenComponent: Component {
+             // look. The header turns standard once its colours have left as the page scrolled (`updateHeaderColorLook`),
+             // and with the photo open, which fades into the standard page (the switch runs as it starts to open or close).
+             var look = profileShownLook(core.snapshot?.look ?? .standard, tabsPinned: false, onChatTab: false)
+-            if self.shownHeaderColorHasLeft || core.isPhotoExpanded || profilePhotoIsOver(expand: core.motion.value(.expand)) {
++            // Edit mode is a standard page whole, as the profile's.
++            if self.isEditing || self.shownHeaderColorHasLeft || core.isPhotoExpanded || profilePhotoIsOver(expand: core.motion.value(.expand)) {
+                 look = .standard
+             }
+             let pageLook = profilePageLook(look, extent: .header)
+@@ -391,7 +394,7 @@ final class SettingsScreenComponent: Component {
+             transition.setFrame(view: self.bottomEdgeEffectView, frame: bottomEdgeFrame)
+             self.bottomEdgeEffectView.update(content: pageGradient.flatMap { UIColor($0.bottom) } ?? pageColor, rect: bottomEdgeFrame, edge: .bottom, edgeSize: bottomEdgeFrame.height, transition: transition)
+             self.bottomEdgeEffectView.isHidden = self.isEditing || bottomEdgeHeight <= 0.0
+-            if self.isSwitchingLook && !transition.animation.isImmediate {
++            if self.isSwitchingEdit || (self.isSwitchingLook && !transition.animation.isImmediate) {
+                 self.controller?.fadeAppearance(to: self.barGlass, duration: SettingsScreenComponent.View.lookSwitchDuration, readaptsGlass: true)
+             } else {
+                 self.controller?.updateAppearance(glass: self.barGlass, animated: false, duration: 0.0)
