@@ -5,7 +5,7 @@ next one, and the two **melt together**. Let go, and they spring apart.
 
 ![The message button pulled down over its label, and the music melted into the balance](screenshots/01-liquid-buttons.png)
 
-[Watch the demo](demo.mp4) (23 seconds, no sound).
+[Watch the demo](demo.mp4) (18 seconds, no sound).
 
 This is an unofficial change to the open-source [Telegram for iOS](https://github.com/TelegramMessenger/Telegram-iOS)
 client. It is not affiliated with Telegram.
@@ -28,13 +28,11 @@ Pull a button towards the one next to it. The gap closes, a neck forms between t
 
 ![The more button melted into mute](screenshots/03-melt.png)
 
-### 3. Music and balance
-
 The music pill and the balance belong to the same family, so they melt into each other too.
 
 ![The music pill melted into the balance](screenshots/04-music-and-balance.png)
 
-### 4. The drag stays with the button
+### 3. The drag stays with the button
 
 Pulling a button no longer scrolls the page, and pulling the balance no longer spins the gifts around the avatar.
 
@@ -93,8 +91,6 @@ the buttons, the balance and the music. Changes to the other files are only in `
 
 - The original design and the iOS code belong to Telegram. The code here is under [GNU GPL v2 or later](LICENSE), like Telegram
   for iOS. It was written with the help of Claude by Anthropic.
-- The phone and the backdrop in the demo come from [Showtime](https://github.com/mishanaer/showtime) by mishanaer. They are not
-  covered by this repository's license.
 - "Alexander" in the pictures and the demo is not a real account. The profile was made only for the video and is not in
   `changes.patch`.
 - The duck sticker, the emoji pattern and the gift artwork belong to Telegram and are not covered by this repository's license.
